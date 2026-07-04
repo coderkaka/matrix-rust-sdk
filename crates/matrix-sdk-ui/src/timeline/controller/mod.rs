@@ -311,7 +311,10 @@ pub fn default_event_filter(event: &AnySyncTimelineEvent, rules: &RoomVersionRul
                                 | MessageType::VerificationRequest(_) => true,
                                 #[cfg(feature = "unstable-msc4274")]
                                 MessageType::Gallery(_) => true,
-                                _ => false,
+                                // Custom msgtypes are passed through so clients can render them
+                                // (they reach clients as `MessageType::Other`); a client that
+                                // doesn't recognise one can still drop it in its own item factory.
+                                _ => true,
                             }
                         }
 

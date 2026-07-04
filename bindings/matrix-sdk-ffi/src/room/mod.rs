@@ -35,7 +35,9 @@ use matrix_sdk_ui::{
 use mime::Mime;
 use ruma::{
     EventId, Int, OwnedDeviceId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomAliasId,
-    ServerName, UserId, assign,
+    ServerName, UserId,
+    api::client::state::get_state_event_for_key,
+    assign,
     events::{
         AnyMessageLikeEventContent, AnySyncTimelineEvent,
         receipt::ReceiptThread,
@@ -475,6 +477,11 @@ impl Room {
     /// Useful for reading custom / app-specific state events that don't have
     /// a corresponding typed content struct.
     ///
+    /// The local state store is tried first, but it only contains the state
+    /// event types the sync configuration requests (with sliding sync, the
+    /// `required_state` list) — anything else falls back to asking the
+    /// homeserver directly.
+    ///
     /// # Arguments
     ///
     /// * `event_type` - The type of the state event to look up (e.g.
@@ -490,16 +497,31 @@ impl Room {
         event_type: String,
         state_key: String,
     ) -> Result<Option<String>, ClientError> {
-        let raw_state = self.inner.get_state_event(event_type.as_str().into(), &state_key).await?;
+        if let Some(raw_state) =
+            self.inner.get_state_event(event_type.as_str().into(), &state_key).await?
+        {
+            return serde_json::to_string(&raw_state).map(Some).map_err(|e| ClientError::Generic {
+                msg: format!("Failed to serialize state event: {e}"),
+                details: Some(format!("{e:?}")),
+            });
+        }
 
-        raw_state
-            .map(|state| {
-                serde_json::to_string(&state).map_err(|e| ClientError::Generic {
-                    msg: format!("Failed to serialize state event: {e}"),
-                    details: Some(format!("{e:?}")),
-                })
-            })
-            .transpose()
+        let mut request = get_state_event_for_key::v3::Request::new(
+            self.inner.room_id().to_owned(),
+            event_type.as_str().into(),
+            state_key,
+        );
+        request.format = get_state_event_for_key::v3::StateEventFormat::Event;
+
+        match self.inner.client().send(request).await {
+            Ok(response) => Ok(Some(response.into_event().json().get().to_owned())),
+            Err(error)
+                if error.as_client_api_error().is_some_and(|e| e.status_code.as_u16() == 404) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Redacts an event from the room.
