@@ -469,6 +469,39 @@ impl Room {
         Ok(response.event_id.to_string())
     }
 
+    /// Get a specific state event in this room, without needing a
+    /// strongly-typed Rust model for its content.
+    ///
+    /// Useful for reading custom / app-specific state events that don't have
+    /// a corresponding typed content struct.
+    ///
+    /// # Arguments
+    ///
+    /// * `event_type` - The type of the state event to look up (e.g.
+    ///   `"m.room.name"` or a custom type).
+    ///
+    /// * `state_key` - The state key that defines this piece of room state.
+    ///   This is often an empty string.
+    ///
+    /// Returns the full raw event encoded as a JSON string, or `None` if the
+    /// room has no state event for this `(event_type, state_key)` pair.
+    pub async fn get_state_event_raw(
+        &self,
+        event_type: String,
+        state_key: String,
+    ) -> Result<Option<String>, ClientError> {
+        let raw_state = self.inner.get_state_event(event_type.as_str().into(), &state_key).await?;
+
+        raw_state
+            .map(|state| {
+                serde_json::to_string(&state).map_err(|e| ClientError::Generic {
+                    msg: format!("Failed to serialize state event: {e}"),
+                    details: Some(format!("{e:?}")),
+                })
+            })
+            .transpose()
+    }
+
     /// Redacts an event from the room.
     ///
     /// # Arguments
@@ -1976,7 +2009,11 @@ impl TryFrom<SdkRoomSendQueueUpdate> for RoomSendQueueUpdate {
 mod tests {
     use std::time::Duration;
 
-    use matrix_sdk::{ruma::room_id, test_utils::mocks::MatrixMockServer};
+    use matrix_sdk::{
+        ruma::{room_id, user_id},
+        test_utils::mocks::MatrixMockServer,
+    };
+    use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
     use tempfile::tempdir;
 
     use super::*;
@@ -2017,5 +2054,51 @@ mod tests {
         std::thread::spawn(move || drop(ffi_room))
             .join()
             .expect("Room::drop panicked on a non-tokio thread");
+    }
+
+    #[tokio::test]
+    async fn get_state_event_raw_returns_a_synced_custom_state_event() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let event_factory =
+            EventFactory::new().room(room_id).sender(user_id!("@alice:example.com"));
+
+        let sdk_room = server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_state_event(
+                    event_factory.custom_state_event("hello").into_raw_sync_state(),
+                ),
+            )
+            .await;
+        let ffi_room = Room::new(sdk_room, None);
+
+        let raw = ffi_room
+            .get_state_event_raw("rs.matrix-sdk.custom.state.test".to_owned(), String::new())
+            .await
+            .expect("get_state_event_raw should succeed")
+            .expect("the custom state event should be present");
+
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(value["type"], "rs.matrix-sdk.custom.state.test");
+        assert_eq!(value["state_key"], "");
+        assert_eq!(value["content"]["value"], "hello");
+    }
+
+    #[tokio::test]
+    async fn get_state_event_raw_returns_none_when_unset() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let sdk_room = server.sync_joined_room(&client, room_id).await;
+        let ffi_room = Room::new(sdk_room, None);
+
+        let raw = ffi_room
+            .get_state_event_raw("rs.matrix-sdk.custom.state.test".to_owned(), String::new())
+            .await
+            .expect("get_state_event_raw should succeed");
+
+        assert!(raw.is_none());
     }
 }

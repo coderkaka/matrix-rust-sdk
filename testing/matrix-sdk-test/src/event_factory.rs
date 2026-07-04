@@ -32,11 +32,12 @@ use ruma::{
         AnyGlobalAccountDataEvent, AnyMessageLikeEvent, AnyRoomAccountDataEvent, AnyStateEvent,
         AnyStrippedStateEvent, AnySyncEphemeralRoomEvent, AnySyncMessageLikeEvent,
         AnySyncStateEvent, AnySyncTimelineEvent, AnyTimelineEvent, BundledMessageLikeRelations,
-        EphemeralRoomEventContent, EventContentFromType, False, GlobalAccountDataEventContent,
-        Mentions, MessageLikeEvent, MessageLikeEventContent, PossiblyRedactedStateEventContent,
-        RedactContent, RedactedMessageLikeEventContent, RedactedStateEventContent,
-        RoomAccountDataEventContent, StateEvent, StateEventContent, StaticEventContent,
-        StaticStateEventContent, StrippedStateEvent, SyncMessageLikeEvent, SyncStateEvent,
+        EmptyStateKey, EphemeralRoomEventContent, EventContentFromType, False,
+        GlobalAccountDataEventContent, Mentions, MessageLikeEvent, MessageLikeEventContent,
+        PossiblyRedactedStateEventContent, RedactContent, RedactedMessageLikeEventContent,
+        RedactedStateEventContent, RoomAccountDataEventContent, StateEvent, StateEventContent,
+        StaticEventContent, StaticStateEventContent, StrippedStateEvent, SyncMessageLikeEvent,
+        SyncStateEvent,
         beacon::BeaconEventContent,
         beacon_info::BeaconInfoEventContent,
         call::{SessionDescription, invite::CallInviteEventContent},
@@ -102,7 +103,7 @@ use ruma::{
     serde::Raw,
     server_name,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::base64_sha256_hash;
@@ -1514,6 +1515,14 @@ impl EventFactory {
         self.event(CustomMessageLikeEventContent)
     }
 
+    /// Create a new `rs.matrix-sdk.custom.state.test` custom state event.
+    pub fn custom_state_event(
+        &self,
+        value: impl Into<String>,
+    ) -> EventBuilder<CustomStateEventContent> {
+        self.event(CustomStateEventContent { value: value.into() }).state_key("")
+    }
+
     /// Set the next server timestamp.
     ///
     /// Timestamps will continue to increase by 1 (millisecond) from that value.
@@ -1854,3 +1863,11 @@ impl From<MembershipState> for PreviousMembership {
 #[derive(Clone, Default, Debug, Serialize, EventContent)]
 #[ruma_event(type = "rs.matrix-sdk.custom.test", kind = MessageLike)]
 pub struct CustomMessageLikeEventContent;
+
+/// A custom state event content, with an arbitrary `value` field, used to
+/// test reading/writing state events that have no strongly-typed Rust model.
+#[derive(Clone, Default, Debug, Serialize, Deserialize, EventContent)]
+#[ruma_event(type = "rs.matrix-sdk.custom.state.test", kind = State, state_key_type = EmptyStateKey)]
+pub struct CustomStateEventContent {
+    pub value: String,
+}
