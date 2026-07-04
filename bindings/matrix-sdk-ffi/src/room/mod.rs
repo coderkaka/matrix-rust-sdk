@@ -524,6 +524,37 @@ impl Room {
         }
     }
 
+    /// Get all state events of a given type in this room, without needing a
+    /// strongly-typed Rust model for their content — one entry per state key.
+    ///
+    /// Unlike [`Self::get_state_event_raw`] this reads the local state store
+    /// only, so it sees exactly the state event types the sync configuration
+    /// delivers; there is no per-key server fallback because the set of state
+    /// keys isn't known up front.
+    ///
+    /// # Arguments
+    ///
+    /// * `event_type` - The type of the state events to look up (e.g.
+    ///   `"m.room.member"` or a custom type).
+    ///
+    /// Returns the full raw events encoded as JSON strings.
+    pub async fn get_state_events_raw(
+        &self,
+        event_type: String,
+    ) -> Result<Vec<String>, ClientError> {
+        let raw_states = self.inner.get_state_events(event_type.as_str().into()).await?;
+
+        raw_states
+            .iter()
+            .map(|state| {
+                serde_json::to_string(state).map_err(|e| ClientError::Generic {
+                    msg: format!("Failed to serialize state event: {e}"),
+                    details: Some(format!("{e:?}")),
+                })
+            })
+            .collect()
+    }
+
     /// Redacts an event from the room.
     ///
     /// # Arguments
@@ -2122,5 +2153,67 @@ mod tests {
             .expect("get_state_event_raw should succeed");
 
         assert!(raw.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_state_events_raw_returns_one_entry_per_state_key() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let event_factory =
+            EventFactory::new().room(room_id).sender(user_id!("@alice:example.com"));
+
+        let sdk_room = server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(
+                        event_factory
+                            .custom_state_event("first")
+                            .state_key("task-1")
+                            .into_raw_sync_state(),
+                    )
+                    .add_state_event(
+                        event_factory
+                            .custom_state_event("second")
+                            .state_key("task-2")
+                            .into_raw_sync_state(),
+                    ),
+            )
+            .await;
+        let ffi_room = Room::new(sdk_room, None);
+
+        let raws = ffi_room
+            .get_state_events_raw("rs.matrix-sdk.custom.state.test".to_owned())
+            .await
+            .expect("get_state_events_raw should succeed");
+
+        assert_eq!(raws.len(), 2);
+
+        let mut state_keys: Vec<String> = raws
+            .iter()
+            .map(|raw| {
+                let value: serde_json::Value = serde_json::from_str(raw).expect("valid JSON");
+                value["state_key"].as_str().expect("state_key present").to_owned()
+            })
+            .collect();
+        state_keys.sort();
+        assert_eq!(state_keys, ["task-1", "task-2"]);
+    }
+
+    #[tokio::test]
+    async fn get_state_events_raw_returns_empty_when_unset() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let sdk_room = server.sync_joined_room(&client, room_id).await;
+        let ffi_room = Room::new(sdk_room, None);
+
+        let raws = ffi_room
+            .get_state_events_raw("rs.matrix-sdk.custom.state.test".to_owned())
+            .await
+            .expect("get_state_events_raw should succeed");
+
+        assert!(raws.is_empty());
     }
 }
