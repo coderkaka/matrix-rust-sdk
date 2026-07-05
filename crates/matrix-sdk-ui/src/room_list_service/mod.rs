@@ -112,8 +112,11 @@ const DEFAULT_ROOM_SUBSCRIPTION_EXTRA_REQUIRED_STATE: &[(StateEventType, &str)] 
 /// separate because custom `StateEventType` values can't be constructed in
 /// const context. A configurable `required_state` builder API would be the
 /// upstreamable version of this.
-const AGENT_EXTRA_REQUIRED_STATE: &[(&str, &str)] =
-    &[("io.element.agent.choice_request", "*"), ("io.element.agent.canvas.steps", "*")];
+const AGENT_EXTRA_REQUIRED_STATE: &[(&str, &str)] = &[
+    ("io.element.agent.choice_request", "*"),
+    ("io.element.agent.canvas.steps", "*"),
+    ("io.element.agent.goal", "*"),
+];
 
 /// The default Sliding Sync connection ID for the room list service.
 pub(crate) const DEFAULT_CONNECTION_ID: &str = "room-list";
