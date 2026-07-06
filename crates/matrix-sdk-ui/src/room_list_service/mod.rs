@@ -116,6 +116,7 @@ const AGENT_EXTRA_REQUIRED_STATE: &[(&str, &str)] = &[
     ("io.element.agent.choice_request", "*"),
     ("io.element.agent.canvas.steps", "*"),
     ("io.element.agent.goal", "*"),
+    ("io.element.agent.objective", "*"),
 ];
 
 /// The default Sliding Sync connection ID for the room list service.
