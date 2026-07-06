@@ -177,22 +177,10 @@ const TARGETS: &[Target] = &[
         description: "macOS (Apple Silicon)",
     },
     Target {
-        triple: "x86_64-apple-darwin",
-        platform: Platform::Macos,
-        status: TargetStatus::TopTier,
-        description: "macOS (Intel)",
-    },
-    Target {
         triple: "aarch64-apple-ios-sim",
         platform: Platform::IosSimulator,
         status: TargetStatus::TopTier,
         description: "iOS Simulator (Apple Silicon)",
-    },
-    Target {
-        triple: "x86_64-apple-ios",
-        platform: Platform::IosSimulator,
-        status: TargetStatus::TopTier,
-        description: "iOS Simulator (Intel) ",
     },
     Target {
         triple: "aarch64-apple-watchos",
