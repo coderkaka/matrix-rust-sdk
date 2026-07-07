@@ -23,7 +23,8 @@ use matrix_sdk::{
     SuccessorRoom as SdkSuccessorRoom,
     encryption::LocalTrust,
     room::{
-        Room as SdkRoom, RoomMemberRole, edit::EditedContent, power_levels::RoomPowerLevelChanges,
+        MessagesOptions, Room as SdkRoom, RoomMemberRole, edit::EditedContent,
+        power_levels::RoomPowerLevelChanges,
     },
     send_queue::RoomSendQueueUpdate as SdkRoomSendQueueUpdate,
 };
@@ -35,7 +36,7 @@ use matrix_sdk_ui::{
 use mime::Mime;
 use ruma::{
     EventId, Int, OwnedDeviceId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomAliasId,
-    ServerName, UserId,
+    ServerName, UInt, UserId,
     api::client::state::get_state_event_for_key,
     assign,
     events::{
@@ -553,6 +554,78 @@ impl Room {
                 })
             })
             .collect()
+    }
+
+    /// Get raw JSON for past revisions of a specific state event (by type + state
+    /// key), most-recent-first — for reconstructing a value-over-time history from a
+    /// repeatedly-overwritten state event (e.g. `io.element.agent.canvas.steps`'
+    /// `metric` field).
+    ///
+    /// Unlike [`Self::get_state_events_raw`], this can't read the local state store:
+    /// Matrix's `/state` API (and therefore the store backing it) only ever holds the
+    /// *latest* revision of a state event — there's no protocol-level way to ask it
+    /// for history. The only place past revisions still exist is the room's timeline,
+    /// since every state write is also inserted there as a normal event. So this
+    /// paginates `/messages` backward (live from the server if not cached) and filters
+    /// for events matching `event_type`/`state_key`.
+    ///
+    /// # Arguments
+    ///
+    /// * `event_type` - The state event type to look up.
+    /// * `state_key` - The state key to look up.
+    /// * `limit` - Stop once this many matching revisions have been found.
+    ///
+    /// Scanning stops at `limit` matches or after examining 2000 timeline events,
+    /// whichever comes first — a bound so a room with few/no matches can't trigger
+    /// unbounded pagination.
+    pub async fn get_state_event_history_raw(
+        &self,
+        event_type: String,
+        state_key: String,
+        limit: u32,
+    ) -> Result<Vec<String>, ClientError> {
+        const MAX_EVENTS_SCANNED: usize = 2000;
+        const PAGE_SIZE: u32 = 100;
+
+        let mut matches = Vec::new();
+        let mut events_scanned = 0usize;
+        let mut options = MessagesOptions::backward();
+        options.limit = UInt::from(PAGE_SIZE);
+
+        loop {
+            let response = self.inner.messages(options).await?;
+            if response.chunk.is_empty() {
+                break;
+            }
+
+            for event in &response.chunk {
+                events_scanned += 1;
+
+                let raw = event.raw().json().get();
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+                    continue;
+                };
+                let is_match = value.get("type").and_then(|v| v.as_str())
+                    == Some(event_type.as_str())
+                    && value.get("state_key").and_then(|v| v.as_str()) == Some(state_key.as_str());
+                if is_match {
+                    matches.push(raw.to_owned());
+                    if matches.len() >= limit as usize {
+                        return Ok(matches);
+                    }
+                }
+            }
+
+            if events_scanned >= MAX_EVENTS_SCANNED {
+                break;
+            }
+
+            let Some(end) = response.end else { break };
+            options = MessagesOptions::backward().from(end.as_str());
+            options.limit = UInt::from(PAGE_SIZE);
+        }
+
+        Ok(matches)
     }
 
     /// Redacts an event from the room.
