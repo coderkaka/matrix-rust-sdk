@@ -2137,7 +2137,7 @@ mod tests {
 
     use matrix_sdk::{
         ruma::{room_id, user_id},
-        test_utils::mocks::MatrixMockServer,
+        test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
     };
     use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
     use tempfile::tempdir;
@@ -2288,5 +2288,73 @@ mod tests {
             .expect("get_state_events_raw should succeed");
 
         assert!(raws.is_empty());
+    }
+
+    const CUSTOM_STATE_TYPE: &str = "rs.matrix-sdk.custom.state.test";
+
+    #[tokio::test]
+    async fn get_state_event_history_raw_filters_by_type_and_state_key() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let sdk_room = server.sync_joined_room(&client, room_id).await;
+        let ffi_room = Room::new(sdk_room, None);
+
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.com"));
+        // A backward-pagination chunk mixing three revisions of task-1's state event with an
+        // unrelated state key and a plain message — only the task-1 revisions should match.
+        server
+            .mock_room_messages()
+            .ok(RoomMessagesResponseTemplate::default().events(vec![
+                f.custom_state_event("rev3").state_key("task-1").into_raw_timeline(),
+                f.text_msg("chatter").into_raw_timeline(),
+                f.custom_state_event("rev2").state_key("task-1").into_raw_timeline(),
+                f.custom_state_event("other").state_key("task-2").into_raw_timeline(),
+                f.custom_state_event("rev1").state_key("task-1").into_raw_timeline(),
+            ]))
+            .mock_once()
+            .mount()
+            .await;
+
+        let raws = ffi_room
+            .get_state_event_history_raw(CUSTOM_STATE_TYPE.to_owned(), "task-1".to_owned(), 20)
+            .await
+            .expect("get_state_event_history_raw should succeed");
+
+        assert_eq!(raws.len(), 3);
+        for raw in &raws {
+            let value: serde_json::Value = serde_json::from_str(raw).expect("valid JSON");
+            assert_eq!(value["type"].as_str(), Some(CUSTOM_STATE_TYPE));
+            assert_eq!(value["state_key"].as_str(), Some("task-1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn get_state_event_history_raw_respects_limit() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!test:example.com");
+        let sdk_room = server.sync_joined_room(&client, room_id).await;
+        let ffi_room = Room::new(sdk_room, None);
+
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.com"));
+        server
+            .mock_room_messages()
+            .ok(RoomMessagesResponseTemplate::default().events(vec![
+                f.custom_state_event("rev5").state_key("task-1").into_raw_timeline(),
+                f.custom_state_event("rev4").state_key("task-1").into_raw_timeline(),
+                f.custom_state_event("rev3").state_key("task-1").into_raw_timeline(),
+                f.custom_state_event("rev2").state_key("task-1").into_raw_timeline(),
+                f.custom_state_event("rev1").state_key("task-1").into_raw_timeline(),
+            ]))
+            .mount()
+            .await;
+
+        let raws = ffi_room
+            .get_state_event_history_raw(CUSTOM_STATE_TYPE.to_owned(), "task-1".to_owned(), 2)
+            .await
+            .expect("get_state_event_history_raw should succeed");
+
+        assert_eq!(raws.len(), 2);
     }
 }
