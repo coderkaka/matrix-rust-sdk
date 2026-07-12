@@ -15,6 +15,8 @@
 /// A module for building a [`RoomIndex`]
 pub mod builder;
 
+pub(crate) mod cjk_tokenizer;
+
 use std::{collections::HashSet, fmt};
 
 use ruma::{
@@ -29,6 +31,7 @@ use tracing::{debug, error, warn};
 use crate::{
     OpStamp, TANTIVY_INDEX_MEMORY_BUDGET,
     error::IndexError,
+    index::cjk_tokenizer::{CJK_TOKENIZER_NAME, CjkBigramTokenizer},
     schema::{MatrixSearchIndexSchema, RoomMessageSchema},
     writer::SearchIndexWriter,
 };
@@ -72,6 +75,10 @@ impl fmt::Debug for RoomIndex {
 
 impl RoomIndex {
     pub(crate) fn new_with(index: Index, schema: RoomMessageSchema, room_id: &RoomId) -> RoomIndex {
+        // Tokenizers are registered per `Index` instance, not persisted with the index files, so
+        // this must run on every construction path (fresh or reopened, on-disk or in-memory).
+        index.tokenizers().register(CJK_TOKENIZER_NAME, CjkBigramTokenizer);
+
         let query_parser = QueryParser::for_index(&index, schema.default_search_fields());
         Self {
             index,

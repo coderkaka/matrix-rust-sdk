@@ -3736,6 +3736,7 @@ dependencies = [
  "ruma",
  "sha2",
  "tantivy",
+ "tantivy-tokenizer-api",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
