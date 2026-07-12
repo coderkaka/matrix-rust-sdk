@@ -416,6 +416,43 @@ mod tests {
         index_message(&mut index, event).expect("failed to add event: {res:?}");
     }
 
+    /// Regression test: `m.notice` is the standard msgtype for bot/automated content (used
+    /// precisely so other bots don't reply to it), so an alerts/monitoring room's messages are
+    /// almost entirely this type rather than `m.text` - excluding it left such rooms silently
+    /// unindexed entirely, not a per-word issue.
+    #[test]
+    fn notice_and_emote_messages_are_indexed() -> Result<(), Box<dyn Error>> {
+        let room_id = room_id!("!room_id:localhost");
+        let mut index = RoomIndexBuilder::new_in_memory(room_id).build();
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alert-bot:localhost"));
+
+        let notice_event_id = event_id!("$notice:localhost");
+        index_message(
+            &mut index,
+            f.notice("新加坡地区网络延迟告警").event_id(notice_event_id).into_any_sync_message_like_event(),
+        )?;
+
+        let emote_event_id = event_id!("$emote:localhost");
+        index_message(
+            &mut index,
+            f.emote("acknowledges the alert").event_id(emote_event_id).into_any_sync_message_like_event(),
+        )?;
+
+        let notice_results = index.search("新加坡", 10, None)?;
+        assert!(
+            notice_results.iter().any(|(_, id)| id == notice_event_id),
+            "an m.notice message's body should be searchable"
+        );
+
+        let emote_results = index.search("acknowledges", 10, None)?;
+        assert!(
+            emote_results.iter().any(|(_, id)| id == emote_event_id),
+            "an m.emote message's body should be searchable"
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn test_search_populated_index() -> Result<(), Box<dyn Error>> {
         let room_id = room_id!("!room_id:localhost");

@@ -108,8 +108,14 @@ impl MatrixSearchIndexSchema for RoomMessageSchema {
     /// Given an [`OriginalSyncRoomMessageEvent`] return a
     /// [`TantivyDocument`].
     fn make_doc(&self, event: OriginalSyncRoomMessageEvent) -> Result<TantivyDocument, IndexError> {
+        // `m.notice` is the standard msgtype for bot/automated content (used precisely so other
+        // bots don't reply to it) - an alert/monitoring room's messages are almost entirely this
+        // type, not `m.text`, so excluding it left such rooms silently unindexed entirely.
+        // `m.emote` ("/me ...") is real searchable user content too.
         let body = match &event.content.msgtype {
             MessageType::Text(content) => Ok(content.body.clone()),
+            MessageType::Notice(content) => Ok(content.body.clone()),
+            MessageType::Emote(content) => Ok(content.body.clone()),
             _ => Err(IndexError::MessageTypeNotSupported),
         }?;
 
