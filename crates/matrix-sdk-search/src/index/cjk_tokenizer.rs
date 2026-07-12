@@ -89,25 +89,45 @@ fn tokenize(text: &str) -> Vec<Token> {
         let (byte_start, c) = chars[i];
 
         if is_cjk(c) {
-            let next_is_cjk = chars.get(i + 1).is_some_and(|&(_, next)| is_cjk(next));
-            let (text_len, byte_end) = if next_is_cjk {
-                let (_, c2) = chars[i + 1];
-                let byte_end = chars.get(i + 2).map_or(text.len(), |&(b, _)| b);
-                (Some([c, c2].iter().collect::<String>()), byte_end)
-            } else {
-                let byte_end = chars.get(i + 1).map_or(text.len(), |&(b, _)| b);
-                (Some(c.to_string()), byte_end)
-            };
+            // Find the extent of this maximal run of consecutive CJK characters, so a query
+            // tokenized the same way builds a phrase query whose adjacent-bigram alignment
+            // matches the substring wherever it occurs - not just at a run's end. A run of one
+            // character has no bigram partner and is kept as a unigram; a run of two or more is
+            // *only* overlapping bigrams, with no extra trailing unigram for the last character
+            // (that character is already covered by the final bigram).
+            let mut run_end = i + 1;
+            while run_end < chars.len() && is_cjk(chars[run_end].1) {
+                run_end += 1;
+            }
+            let run_len = run_end - i;
 
-            tokens.push(Token {
-                offset_from: byte_start,
-                offset_to: byte_end,
-                position,
-                text: text_len.expect("always Some"),
-                position_length: 1,
-            });
-            position += 1;
-            i += 1;
+            if run_len == 1 {
+                let byte_end = chars.get(i + 1).map_or(text.len(), |&(b, _)| b);
+                tokens.push(Token {
+                    offset_from: byte_start,
+                    offset_to: byte_end,
+                    position,
+                    text: c.to_string(),
+                    position_length: 1,
+                });
+                position += 1;
+            } else {
+                for j in i..run_end - 1 {
+                    let (start, c1) = chars[j];
+                    let (_, c2) = chars[j + 1];
+                    let end = chars.get(j + 2).map_or(text.len(), |&(b, _)| b);
+                    tokens.push(Token {
+                        offset_from: start,
+                        offset_to: end,
+                        position,
+                        text: [c1, c2].iter().collect(),
+                        position_length: 1,
+                    });
+                    position += 1;
+                }
+            }
+
+            i = run_end;
         } else if c.is_alphanumeric() {
             let mut j = i;
             while j < chars.len() && !is_cjk(chars[j].1) && chars[j].1.is_alphanumeric() {
@@ -146,25 +166,63 @@ mod tests {
         result
     }
 
+    /// (text, position) pairs, so tests can assert positions are consecutive - this is what a
+    /// phrase query built from the same tokenizer at search time relies on to match.
+    fn tokens_with_positions(text: &str) -> Vec<(String, usize)> {
+        let mut tokenizer = CjkBigramTokenizer;
+        let mut stream = tokenizer.token_stream(text);
+        let mut result = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            result.push((token.text.clone(), token.position));
+        }
+        result
+    }
+
     #[test]
-    fn cjk_text_produces_overlapping_bigrams() {
-        // A trailing unigram is emitted for the run's last character too (it has no following
-        // CJK partner), so single-character queries still match at the end of a run.
-        assert_eq!(tokens_text("标的的进展"), vec!["标的", "的的", "的进", "进展", "展"]);
+    fn cjk_run_produces_only_overlapping_bigrams_no_trailing_unigram() {
+        assert_eq!(tokens_text("标的的进展"), vec!["标的", "的的", "的进", "进展"]);
     }
 
     #[test]
     fn mixed_cjk_and_ascii() {
-        assert_eq!(tokens_text("差事 #42 已完成"), vec!["差事", "事", "42", "已完", "完成", "成"]);
+        assert_eq!(tokens_text("差事 #42 已完成"), vec!["差事", "42", "已完", "完成"]);
     }
 
     #[test]
-    fn single_cjk_character_run() {
+    fn single_cjk_character_run_is_kept_as_a_unigram() {
         assert_eq!(tokens_text("好"), vec!["好"]);
     }
 
     #[test]
     fn ascii_only_is_lowercased_and_word_split() {
         assert_eq!(tokens_text("Hello, World!"), vec!["hello", "world"]);
+    }
+
+    /// Regression test: a query for "新加坡" must align with the same substring appearing
+    /// mid-message, not just when it's the entire (or trailing) text. Before this fix, the
+    /// trailing character of *every* run got an extra unigram token, which only lined up with a
+    /// query's own trailing unigram when the substring was at a run's end - real messages almost
+    /// always continue past it (e.g. "...新加坡的天气"), so the phrase query built from the query
+    /// text ("新加"@0, "加坡"@1, "坡"@2) never matched the document's tokens ("新加"@k, "加坡"@k+1,
+    /// "坡的"@k+2 - no bare "坡" at k+2).
+    #[test]
+    fn substring_query_aligns_with_the_same_text_embedded_mid_message() {
+        let query_tokens = tokens_with_positions("新加坡");
+        let doc_tokens = tokens_with_positions("关于新加坡的通知");
+
+        // The query's bigrams, in relative position order.
+        let query_bigrams: Vec<&str> = query_tokens.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(query_bigrams, vec!["新加", "加坡"]);
+
+        // Those same two bigrams must appear at consecutive positions somewhere in the document.
+        let doc_bigrams: Vec<(&str, usize)> =
+            doc_tokens.iter().map(|(text, position)| (text.as_str(), *position)).collect();
+        let found_adjacent = doc_bigrams.windows(2).any(|window| {
+            window[0].0 == query_bigrams[0]
+                && window[1].0 == query_bigrams[1]
+                && window[1].1 == window[0].1 + 1
+        });
+        assert!(found_adjacent, "query bigrams for 新加坡 must align consecutively in the document's tokens: {doc_bigrams:?}");
     }
 }
