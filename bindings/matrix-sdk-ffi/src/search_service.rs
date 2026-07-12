@@ -21,6 +21,7 @@ use matrix_sdk_ui::search_service::{
     MessageResult as UIMessageResult, PaginationState as SearchServicePaginationState,
     ResultType as UIResultType, SearchService as UISearchService,
 };
+use ruma::RoomId;
 
 use crate::{
     TaskHandle,
@@ -30,6 +31,13 @@ use crate::{
     timeline::{ProfileDetails, TimelineItemContent},
     utils::Timestamp,
 };
+
+/// Cap on how many backwards-pagination requests `reindex_room_for_search`
+/// will issue for a single room, so a room with a huge history doesn't turn
+/// the one-time backfill into an unbounded crawl.
+const SEARCH_BACKFILL_MAX_PAGINATIONS: u32 = 25;
+/// Events requested per backfill pagination batch.
+const SEARCH_BACKFILL_PAGE_SIZE: u16 = 200;
 
 #[matrix_sdk_ffi_macros::export]
 impl Client {
@@ -41,6 +49,62 @@ impl Client {
     /// the search, then [`SearchService::paginate`] to load more results.
     pub fn search_service(&self) -> Arc<SearchService> {
         Arc::new(SearchService { inner: UISearchService::new((*self.inner).clone()) })
+    }
+
+    /// Index this room's history so it becomes searchable, going back as far
+    /// as the timeline start or [`SEARCH_BACKFILL_MAX_PAGINATIONS`], whichever
+    /// comes first.
+    ///
+    /// `RoomEventCache::events()` alone only ever returns the most recently
+    /// loaded chunk, not the room's full local history, so this drives
+    /// backwards pagination first - which resolves from local storage before
+    /// ever touching the network (same as scrolling up in the room would),
+    /// only reaching the server for genuine gaps in what's already synced.
+    ///
+    /// Safe (and cheap) to call repeatedly for the same room: re-adding an
+    /// already-indexed event is a no-op keyed on its event ID.
+    pub async fn reindex_room_for_search(&self, room_id: String) -> Result<(), ClientError> {
+        let room_id =
+            RoomId::parse(&room_id).map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+
+        let room = self
+            .inner
+            .get_room(&room_id)
+            .ok_or_else(|| ClientError::from(anyhow::anyhow!("Unknown room {room_id}")))?;
+
+        let (room_cache, _drop_handles) = self
+            .inner
+            .event_cache()
+            .room(&room_id)
+            .await
+            .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+
+        let pagination = room_cache.pagination();
+        for _ in 0..SEARCH_BACKFILL_MAX_PAGINATIONS {
+            match pagination.run_backwards_once(SEARCH_BACKFILL_PAGE_SIZE).await {
+                Ok(outcome) if outcome.reached_start => break,
+                Ok(_) => continue,
+                Err(err) => {
+                    tracing::warn!("Stopping search backfill early for {room_id}: {err}");
+                    break;
+                }
+            }
+        }
+
+        let events = room_cache
+            .events()
+            .await
+            .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+
+        let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
+
+        let mut search_index_guard = self.inner.search_index().lock().await;
+        search_index_guard
+            .bulk_handle_timeline_event(events.into_iter(), &room_cache, &room_id, &redaction_rules)
+            .await
+            .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+
+        Ok(())
     }
 }
 
