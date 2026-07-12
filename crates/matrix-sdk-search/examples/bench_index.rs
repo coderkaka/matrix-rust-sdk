@@ -103,7 +103,7 @@ fn main() {
     }
 
     // Query latency, averaged over a few representative queries.
-    let queries = ["差事", "标的", "批准", "success_metrics", "不存在的词随便", "新加坡"];
+    let queries = ["差事", "标的", "批准", "success_metrics", "不存在的词随便", "新加坡", "新", "加", "坡"];
     for query in queries {
         let search_start = Instant::now();
         let results = index.search(query, 20, None).expect("search failed");
