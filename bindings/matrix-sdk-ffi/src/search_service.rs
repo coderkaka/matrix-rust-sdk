@@ -62,8 +62,15 @@ impl Client {
     /// only reaching the server for genuine gaps in what's already synced.
     ///
     /// Safe (and cheap) to call repeatedly for the same room: re-adding an
-    /// already-indexed event is a no-op keyed on its event ID.
-    pub async fn reindex_room_for_search(&self, room_id: String) -> Result<(), ClientError> {
+    /// already-indexed event is a no-op keyed on its event ID, and a room
+    /// that has already reached its timeline start returns `true`
+    /// near-instantly without issuing further pagination requests.
+    ///
+    /// Returns whether the room's timeline start was reached - `false` means
+    /// [`SEARCH_BACKFILL_MAX_PAGINATIONS`] was hit first and there's more
+    /// history to search; call this again (e.g. in response to an explicit
+    /// "search older messages" action) to continue from where it left off.
+    pub async fn reindex_room_for_search(&self, room_id: String) -> Result<bool, ClientError> {
         let room_id =
             RoomId::parse(&room_id).map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
 
@@ -79,11 +86,16 @@ impl Client {
             .await
             .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
 
+        let mut reached_start = false;
         let pagination = room_cache.pagination();
         for _ in 0..SEARCH_BACKFILL_MAX_PAGINATIONS {
             match pagination.run_backwards_once(SEARCH_BACKFILL_PAGE_SIZE).await {
-                Ok(outcome) if outcome.reached_start => break,
-                Ok(_) => continue,
+                Ok(outcome) => {
+                    reached_start = outcome.reached_start;
+                    if reached_start {
+                        break;
+                    }
+                }
                 Err(err) => {
                     tracing::warn!("Stopping search backfill early for {room_id}: {err}");
                     break;
@@ -104,7 +116,7 @@ impl Client {
             .await
             .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
 
-        Ok(())
+        Ok(reached_start)
     }
 }
 
