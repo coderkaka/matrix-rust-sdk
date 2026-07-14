@@ -89,6 +89,7 @@ use matrix_sdk_search::error::IndexError;
 #[cfg(doc)]
 use matrix_sdk_search::index::RoomIndex;
 use ruma::{OwnedEventId, OwnedRoomId};
+use tracing::warn;
 
 use crate::{Client, Room};
 
@@ -96,24 +97,41 @@ use crate::{Client, Room};
 /// search stream.
 const SEARCH_RESULTS_PAGE_SIZE: usize = 100;
 
-/// A boxed, score-descending stream of `(score, event_id)` results for a single
+/// A boxed, newest-first stream of `(timestamp, event_id)` results for a single
 /// room.
-type RoomResultStream = Pin<Box<dyn Stream<Item = Result<(f32, OwnedEventId), IndexError>> + Send>>;
+type RoomResultStream = Pin<Box<dyn Stream<Item = Result<(u64, OwnedEventId), IndexError>> + Send>>;
 
-/// A cursor over one room's score-descending search results, used while merging
+/// A cursor over one room's newest-first search results, used while merging
 /// results across rooms.
 struct RoomStreamCursor {
     /// The room these results come from.
     room_id: OwnedRoomId,
 
-    /// The room's score-descending result stream.
+    /// The room's newest-first result stream.
     stream: RoomResultStream,
 
     /// The next result this room would contribute to the merge: a one-item
     /// lookahead buffered from `stream`, so we can compare every room's best
     /// remaining result without consuming it. `None` once the stream is
     /// exhausted.
-    next_result: Option<(f32, OwnedEventId)>,
+    next_result: Option<(u64, OwnedEventId)>,
+}
+
+/// Advance one room's result stream and buffer its next result.
+///
+/// A room-specific error (e.g. a local index that's corrupted or predates a
+/// schema change) is logged and treated as that room having no more results,
+/// rather than aborting the whole cross-room merge - one room's broken index
+/// shouldn't take down search results for every other room.
+async fn advance_cursor(cursor: &mut RoomStreamCursor) {
+    cursor.next_result = match cursor.stream.next().await {
+        Some(Ok(result)) => Some(result),
+        Some(Err(err)) => {
+            warn!(room_id = %cursor.room_id, "excluding room from search results: {err}");
+            None
+        }
+        None => None,
+    };
 }
 
 impl Room {
@@ -124,7 +142,7 @@ impl Room {
         query: &str,
         max_number_of_results: usize,
         pagination_offset: Option<usize>,
-    ) -> Result<Vec<(f32, OwnedEventId)>, IndexError> {
+    ) -> Result<Vec<(u64, OwnedEventId)>, IndexError> {
         let mut search_index_guard = self.client.search_index().lock().await;
         search_index_guard.search(query, max_number_of_results, pagination_offset, self.room_id())
     }
@@ -144,12 +162,11 @@ pub enum SearchError {
 
 impl Room {
     /// Search for messages in this room matching the given query, returning a
-    /// stream of pages of `(score, event_id)` results sorted by descending
-    /// relevance score.
+    /// stream of pages of `(timestamp, event_id)` results ordered newest-first.
     pub fn search_messages(
         &self,
         query: String,
-    ) -> impl Stream<Item = Result<Vec<(f32, OwnedEventId)>, IndexError>> + use<> {
+    ) -> impl Stream<Item = Result<Vec<(u64, OwnedEventId)>, IndexError>> + use<> {
         let room = self.clone();
 
         // TODO: use the client/server API search endpoint for public rooms, as those
@@ -235,17 +252,17 @@ impl GlobalSearchBuilder {
     }
 
     /// Build a stream over the search results across all the rooms in the
-    /// working set, yielding pages of `(room_id, score, event_id)` tuples
-    /// sorted by descending relevance score.
+    /// working set, yielding pages of `(room_id, timestamp, event_id)` tuples
+    /// ordered newest-first by the message timestamp.
     pub fn build(
         self,
-    ) -> impl Stream<Item = Result<Vec<(OwnedRoomId, f32, OwnedEventId)>, IndexError>> {
+    ) -> impl Stream<Item = Result<Vec<(OwnedRoomId, u64, OwnedEventId)>, IndexError>> {
         let query = self.query;
         let rooms = self.room_set;
 
         try_stream! {
-            // One score-descending result stream per room, each primed with its next
-            // result so we can merge across rooms by score.
+            // One newest-first result stream per room, each primed with its next
+            // result so we can merge across rooms by recency.
             let mut cursors: Vec<RoomStreamCursor> = Vec::with_capacity(rooms.len());
             for room in rooms {
                 let room_id = room.room_id().to_owned();
@@ -253,22 +270,19 @@ impl GlobalSearchBuilder {
                 cursors.push(RoomStreamCursor { room_id, stream, next_result: None });
             }
             for cursor in &mut cursors {
-                cursor.next_result = match cursor.stream.next().await {
-                    Some(result) => Some(result?),
-                    None => None,
-                };
+                advance_cursor(cursor).await;
             }
 
             let mut page = Vec::with_capacity(SEARCH_RESULTS_PAGE_SIZE);
             loop {
-                // Pick the room whose next result has the highest relevance score.
+                // Pick the room whose next result is the most recent.
                 let best = cursors
                     .iter()
                     .enumerate()
                     .filter_map(|(index, cursor)| {
-                        cursor.next_result.as_ref().map(|(score, _)| (index, *score))
+                        cursor.next_result.as_ref().map(|(timestamp, _)| (index, *timestamp))
                     })
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b));
+                    .max_by(|(_, a), (_, b)| a.cmp(b));
 
                 let Some((index, _)) = best else {
                     // Every room is exhausted.
@@ -276,17 +290,14 @@ impl GlobalSearchBuilder {
                 };
 
                 let cursor = &mut cursors[index];
-                let (score, event_id) =
+                let (timestamp, event_id) =
                     cursor.next_result.take().expect("the chosen room must have a next result");
                 let room_id = cursor.room_id.clone();
 
                 // Refill this room's lookahead for the next iteration.
-                cursor.next_result = match cursor.stream.next().await {
-                    Some(result) => Some(result?),
-                    None => None,
-                };
+                advance_cursor(cursor).await;
 
-                page.push((room_id, score, event_id));
+                page.push((room_id, timestamp, event_id));
                 if page.len() == SEARCH_RESULTS_PAGE_SIZE {
                     yield std::mem::take(&mut page);
                 }
@@ -326,8 +337,8 @@ impl GlobalSearchBuilder {
     /// Flatten a stream of result pages into a stream of individual results, so
     /// the cross-room merge can compare results one at a time.
     fn flatten_pages(
-        pages: impl Stream<Item = Result<Vec<(f32, OwnedEventId)>, IndexError>>,
-    ) -> impl Stream<Item = Result<(f32, OwnedEventId), IndexError>> {
+        pages: impl Stream<Item = Result<Vec<(u64, OwnedEventId)>, IndexError>>,
+    ) -> impl Stream<Item = Result<(u64, OwnedEventId), IndexError>> {
         try_stream! {
             let mut pages = Box::pin(pages);
             while let Some(page) = pages.next().await {
@@ -351,11 +362,42 @@ impl Client {
 mod tests {
     use std::time::Duration;
 
-    use futures_util::TryStreamExt as _;
+    use futures_util::{TryStreamExt as _, stream};
+    use matrix_sdk_search::error::IndexError;
     use matrix_sdk_test::{BOB, JoinedRoomBuilder, async_test, event_factory::EventFactory};
-    use ruma::{OwnedEventId, OwnedRoomId, event_id, room_id, user_id};
+    use ruma::{OwnedEventId, OwnedRoomId, event_id, owned_event_id, room_id, user_id};
 
+    use super::{RoomStreamCursor, advance_cursor};
     use crate::{sleep::sleep, test_utils::mocks::MatrixMockServer};
+
+    /// A room whose result stream errors out (e.g. a corrupted or
+    /// schema-mismatched local index) must be excluded from the merge instead
+    /// of poisoning it - `advance_cursor` should log and treat it as
+    /// exhausted, not propagate the error.
+    #[async_test]
+    async fn test_advance_cursor_excludes_an_erroring_room_instead_of_propagating() {
+        let room_id = room_id!("!broken:localhost").to_owned();
+        let stream = Box::pin(stream::iter([Err(IndexError::MessageTypeNotSupported)]));
+        let mut cursor = RoomStreamCursor { room_id, stream, next_result: None };
+
+        advance_cursor(&mut cursor).await;
+
+        assert_eq!(cursor.next_result, None);
+    }
+
+    /// Sanity check that a healthy room's results still flow through
+    /// `advance_cursor` unaffected.
+    #[async_test]
+    async fn test_advance_cursor_buffers_a_healthy_rooms_result() {
+        let room_id = room_id!("!healthy:localhost").to_owned();
+        let event_id = owned_event_id!("$event:localhost");
+        let stream = Box::pin(stream::iter([Ok((1000u64, event_id.clone()))]));
+        let mut cursor = RoomStreamCursor { room_id, stream, next_result: None };
+
+        advance_cursor(&mut cursor).await;
+
+        assert_eq!(cursor.next_result, Some((1000u64, event_id)));
+    }
 
     #[async_test]
     async fn test_room_message_search() {
@@ -385,14 +427,14 @@ mod tests {
 
         // Searching for a missing keyword should succeed and yield nothing.
         {
-            let results: Vec<(f32, OwnedEventId)> =
+            let results: Vec<(u64, OwnedEventId)> =
                 room.search_messages("search query".to_owned()).try_concat().await.unwrap();
             assert!(results.is_empty());
         }
 
         // Search for an existing keyword, by event id.
         {
-            let results: Vec<(f32, OwnedEventId)> =
+            let results: Vec<(u64, OwnedEventId)> =
                 room.search_messages("world".to_owned()).try_concat().await.unwrap();
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].1, event_id);
@@ -445,7 +487,7 @@ mod tests {
 
         // Searching for a missing keyword should succeed and yield nothing.
         {
-            let results: Vec<(OwnedRoomId, f32, OwnedEventId)> = client
+            let results: Vec<(OwnedRoomId, u64, OwnedEventId)> = client
                 .search_messages("search query".to_owned())
                 .build()
                 .try_concat()
@@ -456,7 +498,7 @@ mod tests {
 
         // Search for an existing keyword, by event id.
         {
-            let results: Vec<(OwnedRoomId, f32, OwnedEventId)> =
+            let results: Vec<(OwnedRoomId, u64, OwnedEventId)> =
                 client.search_messages("world".to_owned()).build().try_concat().await.unwrap();
             assert_eq!(results.len(), 2);
             // Search results order is not guaranteed, so we check that both expected
@@ -490,7 +532,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_global_message_search_score_ordering() {
+    async fn test_global_message_search_recency_ordering() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
@@ -502,17 +544,13 @@ mod tests {
 
         let f = EventFactory::new().sender(user_id!("@user_id:localhost"));
 
-        // Both rooms get two documents of identical length (padded with filler so
-        // document-length normalization and the per-corpus IDF of "world" match across
-        // rooms). The score then depends only on how many times "world" appears.
-        //
-        // Term frequencies are 4, 3, 2, 1, split so the rooms alternate by rank:
-        // room1 holds the 4x and 2x events, room2 the 3x and 1x events. A correct
-        // cross-room sort therefore interleaves the rooms: r1, r2, r1, r2.
-        let r1_rank1 = event_id!("$r1_rank1:localhost"); // room1, "world" x4
-        let r2_rank2 = event_id!("$r2_rank2:localhost"); // room2, "world" x3
-        let r1_rank3 = event_id!("$r1_rank3:localhost"); // room1, "world" x2
-        let r2_rank4 = event_id!("$r2_rank4:localhost"); // room2, "world" x1
+        // Each room has two "world" messages at explicit timestamps that interleave across the
+        // two rooms: r1@1000, r2@2000, r1@3000, r2@4000. A correct cross-room recency merge
+        // therefore orders them strictly newest-first: r2@4000, r1@3000, r2@2000, r1@1000.
+        let r1_oldest = event_id!("$r1_oldest:localhost"); // ts 1000
+        let r2_older = event_id!("$r2_older:localhost"); // ts 2000
+        let r1_newer = event_id!("$r1_newer:localhost"); // ts 3000
+        let r2_newest = event_id!("$r2_newest:localhost"); // ts 4000
 
         server
             .mock_sync()
@@ -521,27 +559,19 @@ mod tests {
                     .add_joined_room(
                         JoinedRoomBuilder::new(room_id1)
                             .add_timeline_event(
-                                f.text_msg("world world world world filler filler filler filler filler filler")
-                                    .room(room_id1)
-                                    .event_id(r1_rank1),
+                                f.text_msg("hello world").room(room_id1).event_id(r1_oldest).server_ts(1000),
                             )
                             .add_timeline_event(
-                                f.text_msg("world world filler filler filler filler filler filler filler filler")
-                                    .room(room_id1)
-                                    .event_id(r1_rank3),
+                                f.text_msg("hello world").room(room_id1).event_id(r1_newer).server_ts(3000),
                             ),
                     )
                     .add_joined_room(
                         JoinedRoomBuilder::new(room_id2)
                             .add_timeline_event(
-                                f.text_msg("world world world filler filler filler filler filler filler filler")
-                                    .room(room_id2)
-                                    .event_id(r2_rank2),
+                                f.text_msg("hello world").room(room_id2).event_id(r2_older).server_ts(2000),
                             )
                             .add_timeline_event(
-                                f.text_msg("world filler filler filler filler filler filler filler filler filler")
-                                    .room(room_id2)
-                                    .event_id(r2_rank4),
+                                f.text_msg("hello world").room(room_id2).event_id(r2_newest).server_ts(4000),
                             ),
                     );
             })
@@ -549,15 +579,15 @@ mod tests {
 
         sleep(Duration::from_millis(200)).await;
 
-        let results: Vec<(OwnedRoomId, f32, OwnedEventId)> =
+        let results: Vec<(OwnedRoomId, u64, OwnedEventId)> =
             client.search_messages("world".to_owned()).build().try_concat().await.unwrap();
         assert_eq!(results.len(), 4);
 
-        // Results are interleaved across the two rooms strictly by score.
-        assert_eq!((&results[0].0, &results[0].2), (&room_id1.to_owned(), &r1_rank1.to_owned()));
-        assert_eq!((&results[1].0, &results[1].2), (&room_id2.to_owned(), &r2_rank2.to_owned()));
-        assert_eq!((&results[2].0, &results[2].2), (&room_id1.to_owned(), &r1_rank3.to_owned()));
-        assert_eq!((&results[3].0, &results[3].2), (&room_id2.to_owned(), &r2_rank4.to_owned()));
+        // Results are ordered strictly newest-first, interleaving the two rooms by timestamp.
+        assert_eq!((&results[0].0, &results[0].2), (&room_id2.to_owned(), &r2_newest.to_owned()));
+        assert_eq!((&results[1].0, &results[1].2), (&room_id1.to_owned(), &r1_newer.to_owned()));
+        assert_eq!((&results[2].0, &results[2].2), (&room_id2.to_owned(), &r2_older.to_owned()));
+        assert_eq!((&results[3].0, &results[3].2), (&room_id1.to_owned(), &r1_oldest.to_owned()));
     }
 
     #[async_test]
@@ -604,7 +634,7 @@ mod tests {
 
         // Search for an existing keyword, by event id, only in DMs.
         {
-            let results: Vec<(OwnedRoomId, f32, OwnedEventId)> = client
+            let results: Vec<(OwnedRoomId, u64, OwnedEventId)> = client
                 .search_messages("world".to_owned())
                 .only_dm_rooms()
                 .await

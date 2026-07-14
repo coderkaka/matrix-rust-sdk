@@ -380,6 +380,14 @@ pub struct Client {
     store_path: Option<PathBuf>,
 
     content_scanner: RwLock<Option<Arc<ContentScanner>>>,
+
+    /// Per-room resume state for `reindex_room_for_search`'s backward
+    /// pagination, so an explicit "search older messages" action can pick up
+    /// from where the previous pass stopped instead of re-walking from the
+    /// latest event every time.
+    pub(crate) search_backfill_cursors: std::sync::Mutex<
+        std::collections::HashMap<ruma::OwnedRoomId, crate::search_service::SearchBackfillCursor>,
+    >,
 }
 
 impl Client {
@@ -425,6 +433,7 @@ impl Client {
             session_verification_controller,
             store_path,
             content_scanner: Default::default(),
+            search_backfill_cursors: Default::default(),
         };
 
         match store_mode {

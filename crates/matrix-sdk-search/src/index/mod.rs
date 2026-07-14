@@ -23,8 +23,8 @@ use ruma::{
     EventId, OwnedEventId, OwnedRoomId, RoomId, events::room::message::OriginalSyncRoomMessageEvent,
 };
 use tantivy::{
-    Index, IndexReader, TantivyDocument, collector::TopDocs, directory::error::OpenDirectoryError,
-    query::QueryParser, schema::Value,
+    DateTime as TantivyDateTime, Index, IndexReader, Order, TantivyDocument, collector::TopDocs,
+    directory::error::OpenDirectoryError, query::QueryParser, schema::Value,
 };
 use tracing::{debug, error, warn};
 
@@ -35,6 +35,34 @@ use crate::{
     schema::{MatrixSearchIndexSchema, RoomMessageSchema},
     writer::SearchIndexWriter,
 };
+
+/// Characters Tantivy's query grammar treats as syntax (quoted phrases,
+/// `field:value`, boosts, parentheses, wildcards, escapes, ...). Left
+/// unescaped, any of these in raw user input can turn an ordinary search term
+/// into invalid or unintended query syntax - e.g. a single stray `'` (as left
+/// behind by, say, mid-composition pinyin input) opens an unterminated quoted
+/// phrase and hard-fails parsing the query entirely. Deliberately excludes
+/// the space character, so multi-word queries keep splitting into separate
+/// clauses as before.
+const QUERY_SYNTAX_CHARS: &[char] =
+    &['+', '^', '`', ':', '{', '}', '"', '\'', '[', ']', '(', ')', '!', '\\', '*'];
+
+/// Escape any [`QUERY_SYNTAX_CHARS`] in `query` so the whole string is always
+/// treated as literal search text, never as query syntax.
+///
+/// This must only be applied to genuine free-text search input - not to
+/// query strings that are deliberately built using Tantivy's syntax (e.g.
+/// [`RoomIndex::contains`]'s `field:"value"` primary-key lookup).
+pub fn escape_query_syntax(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len());
+    for c in query.chars() {
+        if QUERY_SYNTAX_CHARS.contains(&c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
 
 /// A struct to represent the operations on a [`RoomIndex`]
 #[derive(Debug, Clone)]
@@ -151,24 +179,31 @@ impl RoomIndex {
         query: &str,
         max_number_of_results: usize,
         pagination_offset: Option<usize>,
-    ) -> Result<Vec<(f32, OwnedEventId)>, IndexError> {
+    ) -> Result<Vec<(u64, OwnedEventId)>, IndexError> {
         let query = self.query_parser.parse_query(query)?;
         let searcher = self.get_reader()?.searcher();
 
         let offset = pagination_offset.unwrap_or(0);
 
+        // Order newest-first by the message timestamp (the `date` fast field) rather than by
+        // relevance score: message search is expected to read reverse-chronologically, like
+        // scrolling a room. The returned sort key is the event's timestamp in milliseconds, which
+        // the cross-room merge uses to keep the global order newest-first.
         let results = searcher.search(
             &query,
-            &TopDocs::with_limit(max_number_of_results).and_offset(offset).order_by_score(),
+            &TopDocs::with_limit(max_number_of_results)
+                .and_offset(offset)
+                .order_by_fast_field::<TantivyDateTime>("date", Order::Desc),
         )?;
-        let mut ret: Vec<(f32, OwnedEventId)> = Vec::new();
+        let mut ret: Vec<(u64, OwnedEventId)> = Vec::new();
         let pk = self.schema.primary_key();
 
-        for (score, doc_address) in results {
+        for (date, doc_address) in results {
+            let timestamp = date.map_or(0, |d| d.into_timestamp_millis().max(0) as u64);
             let retrieved_doc: TantivyDocument = searcher.doc(doc_address)?;
             match retrieved_doc.get_first(pk).and_then(|maybe_value| maybe_value.as_str()) {
                 Some(value) => match OwnedEventId::try_from(value) {
-                    Ok(event_id) => ret.push((score, event_id)),
+                    Ok(event_id) => ret.push((timestamp, event_id)),
                     Err(err) => error!("error while parsing event_id from search result: {err:?}"),
                 },
                 _ => error!("unexpected value type while searching documents"),
@@ -364,7 +399,7 @@ mod tests {
 
     use crate::{
         error::IndexError,
-        index::{RoomIndex, RoomIndexOperation, builder::RoomIndexBuilder},
+        index::{RoomIndex, RoomIndexOperation, builder::RoomIndexBuilder, escape_query_syntax},
     };
 
     /// Helper function to add a regular message to the index
@@ -502,6 +537,41 @@ mod tests {
         let result = index.search("sentence", 10, None).expect("search failed with: {result:?}");
 
         assert!(result.is_empty(), "search result not empty: {result:?}");
+
+        Ok(())
+    }
+
+    /// Regression test: a query containing an unbalanced Tantivy syntax
+    /// character (e.g. a stray `'` left behind by mid-composition pinyin
+    /// input) fails to parse as-is - callers of [`RoomIndex::search`] with
+    /// genuine free-text input must run it through [`escape_query_syntax`]
+    /// first (as `SearchIndexGuard::search` in the `matrix-sdk` crate does).
+    #[test]
+    fn test_search_with_unbalanced_query_syntax_characters_errors_unless_escaped() -> Result<(), Box<dyn Error>> {
+        let room_id = room_id!("!room_id:localhost");
+        let mut index = RoomIndexBuilder::new_in_memory(room_id).build();
+
+        let event_id = event_id!("$event_id:localhost");
+        let user_id = user_id!("@user_id:localhost");
+        let f = EventFactory::new().room(room_id).sender(user_id);
+
+        index_message(
+            &mut index,
+            f.text_msg("yun'wei is not a real word").event_id(event_id).into_any_sync_message_like_event(),
+        )?;
+
+        // Genuinely broken (unbalanced delimiter) raw queries - these must fail unescaped.
+        for query in ["yun'wei", "\"unterminated", "(unclosed"] {
+            assert!(index.search(query, 10, None).is_err(), "raw query {query:?} was expected to fail to parse");
+        }
+
+        // Every one of these should parse fine as literal text once escaped, regardless of
+        // whether the raw form happened to fail or just meant something unintended.
+        for query in ["yun'wei", "\"unterminated", "field:value", "(unclosed", "a*b", "!bang"] {
+            index.search(&escape_query_syntax(query), 10, None).unwrap_or_else(|err| {
+                panic!("escaped query {query:?} should not fail to parse, got {err:?}")
+            });
+        }
 
         Ok(())
     }

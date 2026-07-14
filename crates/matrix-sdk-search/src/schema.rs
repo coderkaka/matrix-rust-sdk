@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation};
+use ruma::events::room::message::{OriginalSyncRoomMessageEvent, Relation};
 use tantivy::{
     DateTime, TantivyDocument, doc,
     schema::{
@@ -108,16 +108,16 @@ impl MatrixSearchIndexSchema for RoomMessageSchema {
     /// Given an [`OriginalSyncRoomMessageEvent`] return a
     /// [`TantivyDocument`].
     fn make_doc(&self, event: OriginalSyncRoomMessageEvent) -> Result<TantivyDocument, IndexError> {
-        // `m.notice` is the standard msgtype for bot/automated content (used precisely so other
-        // bots don't reply to it) - an alert/monitoring room's messages are almost entirely this
-        // type, not `m.text`, so excluding it left such rooms silently unindexed entirely.
-        // `m.emote` ("/me ...") is real searchable user content too.
-        let body = match &event.content.msgtype {
-            MessageType::Text(content) => Ok(content.body.clone()),
-            MessageType::Notice(content) => Ok(content.body.clone()),
-            MessageType::Emote(content) => Ok(content.body.clone()),
-            _ => Err(IndexError::MessageTypeNotSupported),
-        }?;
+        // Index the body of *any* message type, not just m.text/m.notice/m.emote:
+        // `RoomMessageEventContent::body()` returns searchable text for every variant, including
+        // custom msgtypes (e.g. `io.element.agent.choice_request` cards, whose body carries the
+        // question and options) and media captions/filenames. `m.notice` in particular is the
+        // standard type for bot/automated content, so an alerts room is almost entirely notices.
+        // Skip only genuinely empty bodies so we don't create contentless documents.
+        let body = event.content.body().to_owned();
+        if body.is_empty() {
+            return Err(IndexError::EmptyMessage);
+        }
 
         let mut document = doc!(
             self.event_id_field => event.event_id.to_string(),

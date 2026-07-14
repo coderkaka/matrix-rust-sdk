@@ -17,11 +17,12 @@ use std::{fmt::Debug, sync::Arc};
 use eyeball_im::VectorDiff;
 use futures_util::{StreamExt as _, pin_mut};
 use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
+use matrix_sdk::room::MessagesOptions;
 use matrix_sdk_ui::search_service::{
     MessageResult as UIMessageResult, PaginationState as SearchServicePaginationState,
     ResultType as UIResultType, SearchService as UISearchService,
 };
-use ruma::RoomId;
+use ruma::{RoomId, UInt};
 
 use crate::{
     TaskHandle,
@@ -37,7 +38,20 @@ use crate::{
 /// the one-time backfill into an unbounded crawl.
 const SEARCH_BACKFILL_MAX_PAGINATIONS: u32 = 25;
 /// Events requested per backfill pagination batch.
-const SEARCH_BACKFILL_PAGE_SIZE: u16 = 200;
+const SEARCH_BACKFILL_PAGE_SIZE: u32 = 200;
+
+/// Where a room's search backfill should resume from on its next
+/// [`Client::reindex_room_for_search`] pass.
+#[derive(Clone, Default)]
+pub(crate) enum SearchBackfillCursor {
+    /// Not started yet - paginate backward from the room's latest event.
+    #[default]
+    Start,
+    /// Resume backward pagination from this `/messages` end token.
+    Resume(String),
+    /// Reached the timeline start; there is nothing left to index.
+    Done,
+}
 
 #[matrix_sdk_ffi_macros::export]
 impl Client {
@@ -55,16 +69,19 @@ impl Client {
     /// as the timeline start or [`SEARCH_BACKFILL_MAX_PAGINATIONS`], whichever
     /// comes first.
     ///
-    /// `RoomEventCache::events()` alone only ever returns the most recently
-    /// loaded chunk, not the room's full local history, so this drives
-    /// backwards pagination first - which resolves from local storage before
-    /// ever touching the network (same as scrolling up in the room would),
-    /// only reaching the server for genuine gaps in what's already synced.
+    /// This paginates backwards over the room via the `/messages` endpoint
+    /// directly (decrypting as it goes) rather than the event cache's
+    /// back-pagination: for a room the user has never opened, the event cache
+    /// holds only the latest synced event(s) with no prev-batch gap token, so
+    /// its back-pagination immediately reports "reached start" and never
+    /// fetches history - leaving all but the newest messages unsearchable.
+    /// Going straight to `/messages` always fetches real history regardless of
+    /// what happens to be cached.
     ///
-    /// Safe (and cheap) to call repeatedly for the same room: re-adding an
-    /// already-indexed event is a no-op keyed on its event ID, and a room
-    /// that has already reached its timeline start returns `true`
-    /// near-instantly without issuing further pagination requests.
+    /// Safe to call repeatedly for the same room: re-adding an already-indexed
+    /// event is a no-op keyed on its event ID, a per-room cursor resumes from
+    /// where the previous pass stopped, and a room that has already reached its
+    /// timeline start returns `true` immediately without issuing any request.
     ///
     /// Returns whether the room's timeline start was reached - `false` means
     /// [`SEARCH_BACKFILL_MAX_PAGINATIONS`] was hit first and there's more
@@ -79,6 +96,19 @@ impl Client {
             .get_room(&room_id)
             .ok_or_else(|| ClientError::from(anyhow::anyhow!("Unknown room {room_id}")))?;
 
+        // Resume from where the previous pass stopped (or from the latest event on
+        // the first pass). Read and release the lock before doing any async work.
+        let mut from = {
+            let cursors = self.search_backfill_cursors.lock().unwrap();
+            match cursors.get(&room_id) {
+                Some(SearchBackfillCursor::Done) => return Ok(true),
+                Some(SearchBackfillCursor::Resume(token)) => Some(token.clone()),
+                Some(SearchBackfillCursor::Start) | None => None,
+            }
+        };
+
+        // The event cache is still needed to resolve edits to their latest version
+        // while indexing; the events themselves come from `/messages`.
         let (room_cache, _drop_handles) = self
             .inner
             .event_cache()
@@ -86,35 +116,47 @@ impl Client {
             .await
             .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
 
+        let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
+
         let mut reached_start = false;
-        let pagination = room_cache.pagination();
         for _ in 0..SEARCH_BACKFILL_MAX_PAGINATIONS {
-            match pagination.run_backwards_once(SEARCH_BACKFILL_PAGE_SIZE).await {
-                Ok(outcome) => {
-                    reached_start = outcome.reached_start;
-                    if reached_start {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("Stopping search backfill early for {room_id}: {err}");
+            let mut options = MessagesOptions::backward().from(from.as_deref());
+            options.limit = UInt::from(SEARCH_BACKFILL_PAGE_SIZE);
+
+            let response = room
+                .messages(options)
+                .await
+                .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+
+            if !response.chunk.is_empty() {
+                let mut search_index_guard = self.inner.search_index().lock().await;
+                search_index_guard
+                    .bulk_handle_timeline_event(
+                        response.chunk.into_iter(),
+                        &room_cache,
+                        &room_id,
+                        &redaction_rules,
+                    )
+                    .await
+                    .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+            }
+
+            match response.end {
+                Some(end) => from = Some(end),
+                None => {
+                    reached_start = true;
                     break;
                 }
             }
         }
 
-        let events = room_cache
-            .events()
-            .await
-            .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
-
-        let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
-
-        let mut search_index_guard = self.inner.search_index().lock().await;
-        search_index_guard
-            .bulk_handle_timeline_event(events.into_iter(), &room_cache, &room_id, &redaction_rules)
-            .await
-            .map_err(|err| ClientError::from(anyhow::Error::from(err)))?;
+        // Persist the resume state for the next pass.
+        let cursor = if reached_start {
+            SearchBackfillCursor::Done
+        } else {
+            from.map_or(SearchBackfillCursor::Start, SearchBackfillCursor::Resume)
+        };
+        self.search_backfill_cursors.lock().unwrap().insert(room_id, cursor);
 
         Ok(reached_start)
     }

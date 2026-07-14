@@ -103,10 +103,28 @@ fn main() {
     }
 
     // Query latency, averaged over a few representative queries.
-    let queries = ["差事", "标的", "批准", "success_metrics", "不存在的词随便", "新加坡", "新", "加", "坡"];
+    let queries = [
+        "差事",
+        "标的",
+        "批准",
+        "success_metrics",
+        "不存在的词随便",
+        "新加坡",
+        "新",
+        "加",
+        "坡",
+        "完成",
+        "已完成",
+        "确认",
+        "变更",
+        "更",
+        "权限变更",
+        "变",
+    ];
     for query in queries {
         let search_start = Instant::now();
-        let results = index.search(query, 20, None).expect("search failed");
+        // High limit so we see the true total number of matches, not a page cap.
+        let results = index.search(query, 100_000, None).expect("search failed");
         let search_duration = search_start.elapsed();
         println!("query {query:?}: {} results in {search_duration:?}", results.len());
     }

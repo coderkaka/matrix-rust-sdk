@@ -35,7 +35,18 @@
 
 use tantivy_tokenizer_api::{Token, TokenStream, Tokenizer};
 
-pub(crate) const CJK_TOKENIZER_NAME: &str = "cjk_bigram";
+/// Name of the CJK tokenizer, as stored in the field's schema.
+///
+/// IMPORTANT: bump the version suffix whenever [`CjkBigramTokenizer`]'s output
+/// changes. The tokenizer implementation isn't persisted with the index, but
+/// the tokens it produced *are* frozen into the on-disk segments. If the
+/// implementation changes while the name stays the same, the schema still
+/// "matches", so old segments (indexed by the previous implementation) are
+/// kept - and their stale tokens no longer line up with queries analysed by
+/// the new implementation, silently making those documents unsearchable.
+/// Changing the name makes the schema differ, which trips the index builder's
+/// self-heal (wipe + rebuild) so every document is re-tokenised consistently.
+pub(crate) const CJK_TOKENIZER_NAME: &str = "cjk_bigram_v2";
 
 #[derive(Clone, Default)]
 pub(crate) struct CjkBigramTokenizer;

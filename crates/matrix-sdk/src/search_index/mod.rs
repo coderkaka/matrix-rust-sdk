@@ -22,7 +22,7 @@ use futures_util::future::join_all;
 use matrix_sdk_base::deserialized_responses::TimelineEvent;
 use matrix_sdk_search::{
     error::IndexError,
-    index::{RoomIndex, RoomIndexOperation, builder::RoomIndexBuilder},
+    index::{RoomIndex, RoomIndexOperation, builder::RoomIndexBuilder, escape_query_syntax},
 };
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, RoomId,
@@ -157,7 +157,7 @@ impl SearchIndexGuard<'_> {
         max_number_of_results: usize,
         pagination_offset: Option<usize>,
         room_id: &RoomId,
-    ) -> Result<Vec<(f32, OwnedEventId)>, IndexError> {
+    ) -> Result<Vec<(u64, OwnedEventId)>, IndexError> {
         if !self.index_map.contains_key(room_id) {
             let index = self.create_index(room_id)?;
             self.index_map.insert(room_id.to_owned(), index);
@@ -165,7 +165,11 @@ impl SearchIndexGuard<'_> {
 
         let index = self.index_map.get_mut(room_id).expect("index should exist");
 
-        index.search(query, max_number_of_results, pagination_offset)
+        // This is the boundary where genuinely free-text user input meets Tantivy's query
+        // parser - escape it so a stray syntax character (e.g. an unmatched `'` from
+        // mid-composition pinyin input) can't turn an ordinary search term into invalid or
+        // unintended query syntax and hard-fail the parse.
+        index.search(&escape_query_syntax(query), max_number_of_results, pagination_offset)
     }
 
     /// Given a [`TimelineEvent`] this function will derive a
@@ -244,6 +248,13 @@ async fn handle_possible_edit(
         if let Some(recent) = get_most_recent_edit(cache, &replacement_data.event_id).await {
             return Some(RoomIndexOperation::Edit(replacement_data.event_id.clone(), recent));
         } else {
+            // The original isn't resolvable (e.g. a backfill paginates newest-first and hasn't
+            // reached the original's older page yet). No-op rather than indexing the edit on its
+            // own: doing so produces a separate document per edit revision, so a message edited
+            // many times shows up as many near-duplicate search hits. The trade-off is that text
+            // introduced only by an edit (e.g. a status changing to "已完成") isn't searchable
+            // until the original is also indexed; proper de-duplicated edit handling in the
+            // backfill path is left as a follow-up.
             return Some(RoomIndexOperation::Noop);
         }
     }
@@ -256,15 +267,19 @@ async fn handle_room_message(
     event: SyncRoomMessageEvent,
     cache: &RoomEventCache,
 ) -> Option<RoomIndexOperation> {
-    if let Some(event) = event.as_original() {
-        return handle_possible_edit(event, cache).await.or(get_most_recent_edit(
-            cache,
-            &event.event_id,
-        )
-        .await
-        .map(RoomIndexOperation::Add));
+    let event = event.as_original()?;
+
+    if let Some(op) = handle_possible_edit(event, cache).await {
+        return Some(op);
     }
-    None
+
+    // Index the message. Prefer the cache's most-recent-edit view (so a later edit
+    // supersedes the original's body), but fall back to the event we already have
+    // in hand when the cache doesn't know it - e.g. events fetched directly via
+    // `/messages` during a search backfill, which are never added to the event
+    // cache. Without this fallback such events would silently never be indexed.
+    let latest = get_most_recent_edit(cache, &event.event_id).await.unwrap_or_else(|| event.clone());
+    Some(RoomIndexOperation::Add(latest))
 }
 
 /// Return a [`RoomIndexOperation::Edit`] or [`RoomIndexOperation::Remove`]
@@ -361,6 +376,87 @@ mod tests {
 
         assert_eq!(response.len(), 1, "unexpected numbers of responses: {response:?}");
         assert_eq!(response[0].1, event_id, "event id doesn't match: {response:?}");
+    }
+
+    /// Regression test for search backfill: events fetched via `/messages` are
+    /// handed straight to the index and are *never* added to the event cache,
+    /// so indexing must not require finding them there. A room whose history
+    /// isn't cached would otherwise stay unsearchable.
+    #[cfg(feature = "experimental-search")]
+    #[async_test]
+    async fn test_event_absent_from_the_cache_is_still_indexed() {
+        let mock_server = MatrixMockServer::new().await;
+        let client = mock_server.client_builder().build().await;
+
+        let event_cache = client.event_cache();
+        event_cache.subscribe().unwrap();
+
+        let room_id = room_id!("!room_id:localhost");
+        let event_id = event_id!("$backfilled:localhost");
+        let user_id = user_id!("@user_id:localhost");
+
+        // Sync the room so it (and its event cache) exists, but *without* the
+        // message we're about to index - mirroring a room whose history isn't cached.
+        let room = mock_server.sync_joined_room(&client, room_id).await;
+
+        let (room_cache, _drop_handles) =
+            event_cache.room(room_id).await.expect("room event cache should exist");
+        let rules = room.clone_info().room_version_rules_or_default().redaction;
+
+        let event = EventFactory::new()
+            .text_msg("backfilled sentence")
+            .event_id(event_id)
+            .sender(user_id)
+            .room(room_id)
+            .into_event();
+
+        client
+            .search_index()
+            .lock()
+            .await
+            .bulk_handle_timeline_event([event].into_iter(), &room_cache, room_id, &rules)
+            .await
+            .expect("indexing an uncached event should succeed");
+
+        let response = room.search("backfilled", 5, None).await.expect("search should succeed");
+
+        assert_eq!(response.len(), 1, "event absent from the cache should still be indexed: {response:?}");
+        assert_eq!(response[0].1, event_id, "event id doesn't match: {response:?}");
+    }
+
+    /// Regression test: a query with a stray syntax character - such as an
+    /// unmatched `'` left behind by mid-composition pinyin input - must not
+    /// hard-fail the search, in this room or (per `advance_cursor` in
+    /// `message_search.rs`) any other room being searched at the same time.
+    #[cfg(feature = "experimental-search")]
+    #[async_test]
+    async fn test_search_with_a_stray_syntax_character_does_not_error() {
+        let mock_server = MatrixMockServer::new().await;
+        let client = mock_server.client_builder().build().await;
+
+        client.event_cache().subscribe().unwrap();
+
+        let room_id = room_id!("!room_id:localhost");
+        let event_id = event_id!("$event_id:localost");
+        let user_id = user_id!("@user_id:localost");
+
+        let event_factory = EventFactory::new();
+        let room = mock_server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_bulk(vec![
+                    event_factory
+                        .text_msg("this is a sentence")
+                        .event_id(event_id)
+                        .sender(user_id)
+                        .into_raw_sync(),
+                ]),
+            )
+            .await;
+
+        let response = room.search("yun'wei", 5, None).await;
+
+        assert!(response.is_ok(), "search should not error on a stray quote character: {response:?}");
     }
 
     #[cfg(feature = "experimental-search")]
